@@ -21,12 +21,26 @@ nvidia-smi
 (nvcc --version || echo "nvcc: NOT FOUND") 2>&1 | tail -2
 nproc; free -g | head -2; df -h "$WORK" | tail -1
 
+# Fail before the long install if this machine cannot run the check at all.
+driver_cuda="$(nvidia-smi | grep -o 'CUDA Version: [0-9.]*' | grep -o '[0-9.]*$' || true)"
+if [ -z "$driver_cuda" ] || [ "${driver_cuda%%.*}" -lt 13 ]; then
+  echo "FATAL: the host driver supports CUDA '${driver_cuda:-unknown}', but sglang main needs CUDA 13."
+  echo "Terminate this pod and deploy one with Additional filters > CUDA Versions = 13.0."
+  exit 2
+fi
+free_gb="$(df -BG --output=avail "$WORK" | tail -1 | tr -dc '0-9')"
+if [ "$free_gb" -lt "${MIN_FREE_GB:-40}" ]; then
+  echo "FATAL: only ${free_gb}GB free under $WORK; about 40GB is needed."
+  echo "Raise Container Disk to 100GB (Edit Pod), or re-run with WORK=/workspace/pr56039 if that disk is larger."
+  exit 3
+fi
+
 step "system packages"
 if [ ! -f "$WORK/.apt_done" ]; then
   apt-get update -qq
   apt-get install -y -qq --no-install-recommends \
     build-essential cmake perl pkg-config libssl-dev git curl ca-certificates \
-    libnuma1 libnuma-dev ffmpeg tmux jq >/dev/null
+    libnuma1 libnuma-dev tmux jq >/dev/null
   touch "$WORK/.apt_done"
 fi
 
