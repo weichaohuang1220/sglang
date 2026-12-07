@@ -10,6 +10,8 @@ SCRIPTS="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 export HF_HOME="$WORK/hf"
 export PATH="$HOME/.local/bin:$HOME/.cargo/bin:$PATH"
 # shellcheck disable=SC1091
+[ -f "$WORK/env.sh" ] && source "$WORK/env.sh"
+# shellcheck disable=SC1091
 source "$WORK/venv/bin/activate"
 # shellcheck disable=SC1091
 source "$WORK/commits.env"

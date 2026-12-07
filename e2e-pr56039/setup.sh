@@ -44,6 +44,41 @@ if [ ! -f "$WORK/.apt_done" ]; then
   touch "$WORK/.apt_done"
 fi
 
+step "CUDA toolkit (nvcc)"
+# sshd sessions do not inherit the image's PATH, so look in the usual places first.
+find_cuda_home() {
+  local candidate
+  if command -v nvcc >/dev/null 2>&1; then
+    dirname "$(dirname "$(readlink -f "$(command -v nvcc)")")"; return 0
+  fi
+  for candidate in /usr/local/cuda /usr/local/cuda-13*; do
+    if [ -x "$candidate/bin/nvcc" ]; then echo "$candidate"; return 0; fi
+  done
+  return 1
+}
+if ! CUDA_HOME="$(find_cuda_home)"; then
+  echo "nvcc not found in the image; installing cuda-toolkit-13-0 from NVIDIA's apt repository"
+  . /etc/os-release
+  repo="ubuntu${VERSION_ID//./}/$(uname -m)"
+  if ! apt-cache show cuda-toolkit-13-0 >/dev/null 2>&1; then
+    curl -fsSL -o /tmp/cuda-keyring.deb \
+      "https://developer.download.nvidia.com/compute/cuda/repos/$repo/cuda-keyring_1.1-1_all.deb"
+    dpkg -i /tmp/cuda-keyring.deb
+    apt-get update -qq
+  fi
+  apt-get install -y -qq --no-install-recommends cuda-toolkit-13-0 >/dev/null
+  CUDA_HOME="$(find_cuda_home)"
+fi
+export CUDA_HOME
+export PATH="$CUDA_HOME/bin:$PATH"
+nvcc --version | tail -1
+cat > "$WORK/env.sh" <<ENV
+export CUDA_HOME="$CUDA_HOME"
+export PATH="$CUDA_HOME/bin:\$PATH"
+ENV
+# Other ssh sessions on this pod (the kernel build) need the same PATH.
+cp "$WORK/env.sh" /etc/profile.d/cuda-home.sh 2>/dev/null || true
+
 step "uv and rust"
 if ! command -v uv >/dev/null 2>&1 && [ ! -x "$HOME/.local/bin/uv" ]; then
   curl -LsSf https://astral.sh/uv/install.sh | sh
