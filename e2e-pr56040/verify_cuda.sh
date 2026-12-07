@@ -8,6 +8,12 @@
 # a fresh process. Expected: exit 136 (SIGFPE) before the fix, exit 0 after.
 # Then runs the wheel's own tests/test_activation.py on the patched build.
 #
+# To fit a small machine the build is reduced (REDUCED_BUILD=0 turns this off):
+# only the common_ops library that sgl_kernel loads on this GPU is built, and
+# device code is generated for this GPU's architecture only. That is a scratch
+# edit of CMakeLists.txt in the work dir, not part of the PR; activation.cu is
+# compiled with the project's own flags otherwise.
+#
 # Needs: an NVIDIA GPU, a CUDA *devel* toolkit (nvcc) of the same major version
 # as the torch 2.15.0 wheel that pip can install, git, and network access to
 # github.com and PyPI. Everything goes into its own directory and virtualenv;
@@ -17,13 +23,19 @@
 #         tail -f verify_cuda.out          # progress
 #         cat <workdir>/SUMMARY.txt        # final result
 #
-# Optional env: WORKDIR, JOBS, NVCC_THREADS, CU_TAG (e.g. cu130),
+# Optional env: WORKDIR, NVCC_THREADS, CU_TAG (e.g. cu130),
+#   JOBS_SEQ       parallel compile jobs to try in turn (e.g. "5 2 1"); the next,
+#                  smaller one is used when compilers get killed for memory,
+#   FRESH=1        delete the source checkout and old logs first,
 #   WAIT_FOR_FILE  another job's done marker: do not start compiling until it exists,
 #   WAIT_FOR_PROC  pgrep -f regex of another job: do not start compiling while it matches,
 #   GO_FILE        (default <workdir>/GO) touch it to skip that wait,
 #   LOW_PRIORITY=0 keep normal CPU priority (default: nice 19, to share the machine).
 # Environment checks, the virtualenv and the source checkout run right away; only
 # the builds and the GPU tests wait for the other job.
+# The body is one function so bash has parsed all of it before running any of it:
+# re-downloading this file over a running copy cannot change that copy.
+main() {
 set -uo pipefail
 [ "${LOW_PRIORITY:-1}" = "1" ] && renice -n 19 $$ >/dev/null 2>&1
 
@@ -43,6 +55,15 @@ ACT_CU="python/sglang/kernels/aot/csrc/elementwise/activation.cu"
 OPS="silu_and_mul gelu_tanh_and_mul gelu_and_mul"
 
 mkdir -p "$WORKDIR"
+# One run per work dir: a second copy would compile into the same build dir.
+exec 9> "$WORKDIR/.lock"
+if command -v flock >/dev/null && ! flock -n 9; then
+  echo "[verify] another run holds $WORKDIR/.lock; this copy exits and leaves it alone"
+  exit 0
+fi
+if [ "${FRESH:-0}" = "1" ]; then
+  rm -rf "$WORKDIR/sglang" "$WORKDIR"/build_*.log* "$WORKDIR"/repro_*.log "$WORKDIR/pytest_after.log"
+fi
 SUMMARY="$WORKDIR/SUMMARY.txt"
 : > "$SUMMARY"
 say() { echo "[verify] $*"; }
@@ -109,11 +130,15 @@ mem_limit_gb() {
   echo "$total"
 }
 CPUS=$(cpu_limit); MEM_GB=$(mem_limit_gb)
-JOBS=${JOBS:-$(( CPUS < MEM_GB / 6 ? CPUS : MEM_GB / 6 ))}
-[ "$JOBS" -lt 1 ] && JOBS=1
-[ "$JOBS" -gt 32 ] && JOBS=32
-NVCC_THREADS=${NVCC_THREADS:-4}
-say "GPU=$GPU_NAME driver=$DRIVER nvcc=$NVCC_VER cuda_home=$CUDA_HOME_DIR cpus=$CPUS mem=${MEM_GB}G jobs=$JOBS nvcc_threads=$NVCC_THREADS"
+# One CUTLASS-heavy translation unit can take around 10 GB per compiler process.
+J1=$(( MEM_GB / 10 ))
+[ "$J1" -gt "$CPUS" ] && J1=$CPUS
+[ "$J1" -gt 8 ] && J1=8
+[ "$J1" -lt 1 ] && J1=1
+J2=$(( J1 / 2 )); [ "$J2" -lt 1 ] && J2=1
+JOBS_SEQ="${JOBS_SEQ:-$(printf '%s\n' "$J1" "$J2" 1 | awk '!seen[$0]++' | tr '\n' ' ')}"
+NVCC_THREADS=${NVCC_THREADS:-1}
+say "GPU=$GPU_NAME driver=$DRIVER nvcc=$NVCC_VER cuda_home=$CUDA_HOME_DIR cpus=$CPUS mem=${MEM_GB}G jobs_seq=$JOBS_SEQ nvcc_threads=$NVCC_THREADS"
 
 # ---------- 1. isolated Python 3.11 env ----------
 say "python environment"
@@ -147,6 +172,12 @@ read -r TORCH_VER TORCH_CUDA TORCH_GPU_OK <<< "$TORCH_INFO"
 say "torch=$TORCH_VER torch_cuda=$TORCH_CUDA cuda_available=$TORCH_GPU_OK"
 [ "$TORCH_GPU_OK" = "True" ] || die "torch $TORCH_VER (CUDA $TORCH_CUDA) cannot use the GPU with driver $DRIVER"
 [ "${TORCH_CUDA%%.*}" = "$NVCC_MAJOR" ] || die "CUDA major mismatch: nvcc $NVCC_VER vs torch built for CUDA $TORCH_CUDA; pick an image whose toolkit matches"
+GPU_CAP=$(python -c "import torch; p = torch.cuda.get_device_properties(0); print(p.major * 10 + p.minor)") \
+  || die "could not read the GPU's compute capability"
+# sgl_kernel loads sm90/common_ops on compute capability 90 and sm100/common_ops on every other GPU.
+if [ "$GPU_CAP" = "90" ]; then OPS_DIR=sm90; else OPS_DIR=sm100; fi
+BUILD_TARGET="common_ops_${OPS_DIR}_build"
+say "compute capability=$GPU_CAP, sgl_kernel will load $OPS_DIR/common_ops"
 
 # ---------- 2. sources ----------
 say "sources"
@@ -158,6 +189,38 @@ git checkout -q "$BRANCH" -- "$ACT_CU"
 PR_SHA=$(git rev-parse --short HEAD); BASE_SHA=$(git rev-parse --short HEAD~1)
 git diff --quiet HEAD~1 HEAD -- "$ACT_CU" && die "HEAD~1 and HEAD have the same activation.cu; wrong branch?"
 cd python/sglang/kernels/aot || die "no aot dir"
+
+BUILD_NOTE="build: full wheel, project flags unchanged"
+TARGET_ARGS=()
+git checkout -q HEAD -- CMakeLists.txt
+if [ "${REDUCED_BUILD:-1}" = "1" ]; then
+  GENCODE_NOTE=$(python - "$GPU_CAP" "$BUILD_TARGET" <<'PY'
+import re
+import sys
+
+cap, target = sys.argv[1], sys.argv[2]
+lines = open("CMakeLists.txt").read().split("\n")
+keep = f'-gencode=arch=compute_{cap},code=sm_{cap}"'
+has_keep = any(keep in line for line in lines)
+out, optional = [], 0
+for line in lines:
+    if has_keep and "-gencode=arch=" in line and keep not in line:
+        continue
+    m = re.match(r"^install\(TARGETS (\w+) LIBRARY DESTINATION ([^)]*)\)\s*$", line)
+    if m and m.group(1) != target:
+        line = f"install(TARGETS {m.group(1)} LIBRARY DESTINATION {m.group(2)} OPTIONAL)"
+        optional += 1
+    out.append(line)
+if optional != 2 or not any(f"install(TARGETS {target} " in line for line in out):
+    sys.exit("unexpected install rules in CMakeLists.txt")
+open("CMakeLists.txt", "w").write("\n".join(out))
+print(f"device code for sm_{cap} only" if has_keep else "gencode list unchanged")
+PY
+  ) || die "could not prepare the reduced build"
+  git diff -- CMakeLists.txt > "$WORKDIR/cmake_scratch.diff"
+  TARGET_ARGS=("-Cbuild.targets=$BUILD_TARGET")
+  BUILD_NOTE="build: reduced to fit ${MEM_GB}G of RAM: only $BUILD_TARGET (the library sgl_kernel loads on compute capability $GPU_CAP), $GENCODE_NOTE; scratch edit of CMakeLists.txt, not part of the PR"
+fi
 
 cat > "$WORKDIR/repro.py" <<'PY'
 import sys
@@ -172,7 +235,6 @@ torch.cuda.synchronize()
 print(sys.argv[1], "returned", tuple(y.shape), y.dtype)
 PY
 
-export CMAKE_BUILD_PARALLEL_LEVEL="$JOBS"
 export CMAKE_ARGS="-DSGL_KERNEL_COMPILE_THREADS=$NVCC_THREADS"
 export CMAKE_POLICY_VERSION_MINIMUM=3.5
 export LIBRARY_PATH="$CUDA_HOME_DIR/lib64:$CUDA_HOME_DIR/lib64/stubs${LIBRARY_PATH:+:$LIBRARY_PATH}"
@@ -182,14 +244,27 @@ if [ -d "$CUDA_HOME_DIR/include/cccl" ]; then
 fi
 
 build_and_install() {  # $1 = label
-  local log="$WORKDIR/build_$1.log" t0=$SECONDS
-  say "building ($1), log: $log"
-  rm -rf dist
-  $UV build --wheel -Cbuild-dir=build . --no-build-isolation > "$log" 2>&1 \
-    || { tail -40 "$log"; die "build ($1) failed, see $log"; }
+  local log="$WORKDIR/build_$1.log" t0=$SECONDS j ok=0 tried=""
+  : > "$log"
+  for j in $JOBS_SEQ; do
+    say "building ($1) with $j parallel jobs, log: $log"
+    tried="$tried $j"
+    rm -rf dist
+    # -k0: finish every object that can be built, so a retry only repeats the failed ones.
+    if CMAKE_BUILD_PARALLEL_LEVEL=$j $UV build --wheel -Cbuild-dir=build "${TARGET_ARGS[@]}" -Cbuild.tool-args=-k0 . --no-build-isolation > "$log.attempt" 2>&1; then ok=1; fi
+    { echo "===== attempt with $j parallel jobs ====="; cat "$log.attempt"; } >> "$log"
+    [ "$ok" = "1" ] && break
+    # Only a compiler killed for memory is worth another try with fewer jobs.
+    grep -qE "^Killed|died due to signal 9" "$log.attempt" || break
+    say "compiler processes were killed for memory with $j jobs"
+  done
+  if [ "$ok" != "1" ]; then
+    grep -nE "FAILED:|[Ee]rror|Killed" "$log.attempt" | grep -v "warning" | cut -c1-300 | head -30
+    die "build ($1) failed (parallel jobs tried:$tried), see $log"
+  fi
   $UV pip install dist/*.whl --force-reinstall --no-deps >> "$log" 2>&1 || die "wheel install ($1) failed"
   say "build ($1) took $(( (SECONDS - t0) / 60 )) min"
-  echo "build_$1: $(( (SECONDS - t0) / 60 )) min" >> "$SUMMARY"
+  echo "build_$1: $(( (SECONDS - t0) / 60 )) min (parallel jobs tried:$tried)" >> "$SUMMARY"
 }
 wait_for_other_job() {
   # Compiling takes every core; let the other job on this machine finish first.
@@ -231,6 +306,7 @@ run_repro() {  # $1 = label
 note "== sglang PR #56040 GPU verification =="
 note "GPU: $GPU_NAME | driver $DRIVER | CUDA toolkit $NVCC_VER | torch $TORCH_VER | python $(python -V 2>&1 | cut -d' ' -f2)"
 note "base commit $BASE_SHA (pre-fix activation.cu), PR commit $PR_SHA"
+note "$BUILD_NOTE"
 
 say "preparation finished"
 wait_for_other_job
@@ -240,7 +316,7 @@ git checkout -q HEAD~1 -- "$WORKDIR/sglang/$ACT_CU"
 grep -q "numel() == 0" "$WORKDIR/sglang/$ACT_CU" && die "pre-fix source already has the guard"
 build_and_install before
 wait_for_gpu
-note "sgl_kernel $(python -c 'import sgl_kernel; print(sgl_kernel.__version__)' 2>/dev/null)"
+note "sgl_kernel $(cd "$WORKDIR" && python -c 'import sgl_kernel; print(sgl_kernel.__version__, "loaded", sgl_kernel.common_ops.__file__)' 2>/dev/null | tail -n 1)"
 run_repro before
 
 # ---------- 4. patched build ----------
@@ -259,3 +335,5 @@ python -m pytest tests/test_activation.py --noconftest -q -p no:cacheprovider -k
 
 note "== done =="
 say "summary written to $SUMMARY"
+}
+main "$@"
