@@ -111,8 +111,6 @@ def gather_dp_attention_lora_batch_info(
     has_global_active_lora: bool,
     no_lora_weight_index: int,
     local_lm_head_batch_info: LoRABatchInfo | None,
-    *,
-    logprob_chunk_size: int,
 ) -> tuple[
     LoRABatchInfo,
     LoRABatchInfo | None,
@@ -186,15 +184,16 @@ def gather_dp_attention_lora_batch_info(
 
     template = global_batch_info
     lm_head_batch_info = build_token_lora_batch_info(template, global_weight_indices)
+    chunk_size = envs.SGLANG_LOGPROB_CHUNK_SIZE.get()
     if (
         envs.SGLANG_ENABLE_LOGPROB_CHUNK.get()
-        and global_weight_indices.shape[0] > logprob_chunk_size
+        and global_weight_indices.shape[0] > chunk_size
     ):
         lm_head_pass_batch_infos = [
             build_token_lora_batch_info(
-                template, global_weight_indices[start : start + logprob_chunk_size]
+                template, global_weight_indices[start : start + chunk_size]
             )
-            for start in range(0, global_weight_indices.shape[0], logprob_chunk_size)
+            for start in range(0, global_weight_indices.shape[0], chunk_size)
         ]
     else:
         lm_head_pass_batch_infos = None
@@ -682,7 +681,6 @@ class TritonLoRABackend(BaseLoRABackend):
                 self.has_global_active_lora,
                 self._no_lora_weight_index,
                 self.lm_head_batch_info,
-                logprob_chunk_size=self._logprob_chunk_size(),
             )
         )
         if self.global_batch_info is None:

@@ -22,6 +22,7 @@ from sglang.srt.model_executor.runner_utils.pool import (
 )
 from sglang.srt.runtime_context import get_exec
 from sglang.srt.utils.device import async_d2h, is_pin_memory_available
+from sglang.srt.utils.log_utils import print_warning_once
 
 if TYPE_CHECKING:
     from sglang.srt.layers.logits_processor import LogitsMetadata, LogitsProcessorOutput
@@ -552,25 +553,17 @@ def _deterministic_inference_enabled() -> bool:
 
 # Scratch allocations and caching-allocator segment rounding in the borrow scope.
 _GRAPH_POOL_BORROW_SLACK_BYTES = 64 << 20
-
-# Default input-logprob chunk: the rows whose three full-vocabulary fp32
-# matrices (the count `_can_borrow_logprob_memory` uses) fit this budget.
-_LOGPROB_CHUNK_BUDGET_BYTES = 1 << 30
-_LOGPROB_CHUNK_ROW_ALIGN = 64
-_MAX_DEFAULT_LOGPROB_CHUNK_ROWS = 2048
+# A chunk shrunk to fit free memory keeps a multiple of these rows.
+_SHRUNK_CHUNK_ROW_ALIGN = 64
 
 
-def resolve_logprob_chunk_size(vocab_size: Optional[int]) -> int:
-    # The default depends on the vocabulary only, never on free memory, so TP ranks
-    # and the LoRA lm_head passes split a batch alike; 2048 rows if it is unknown.
-    chunk_size = envs.SGLANG_LOGPROB_CHUNK_SIZE.get()
-    if chunk_size is not None:
-        return chunk_size
-    if vocab_size is None:
-        return _MAX_DEFAULT_LOGPROB_CHUNK_ROWS
-    rows = _LOGPROB_CHUNK_BUDGET_BYTES // (3 * vocab_size * 4)
-    rows -= rows % _LOGPROB_CHUNK_ROW_ALIGN
-    return max(_LOGPROB_CHUNK_ROW_ALIGN, min(rows, _MAX_DEFAULT_LOGPROB_CHUNK_ROWS))
+def _free_device_bytes(device: torch.device) -> int:
+    free_bytes, _ = torch.cuda.mem_get_info(device)
+    # The caching allocator reuses its own free blocks before asking the driver.
+    cached_bytes = torch.cuda.memory_reserved(device) - torch.cuda.memory_allocated(
+        device
+    )
+    return free_bytes + cached_bytes
 
 
 class InputLogprobProcessor:
@@ -591,7 +584,7 @@ class InputLogprobProcessor:
         # enable chunked logprobs processing
         self.enable_logprobs_chunk = envs.SGLANG_ENABLE_LOGPROB_CHUNK.get()
         # chunk size for logprobs processing
-        self.logprobs_chunk_size = resolve_logprob_chunk_size(vocab_size)
+        self.logprobs_chunk_size = envs.SGLANG_LOGPROB_CHUNK_SIZE.get()
         # Compute input logprobs from logits + logsumexp, skipping the
         # full-vocab log-softmax materialization. Deterministic inference
         # keeps the exact log_softmax path: the fused logsumexp reduces in a
@@ -629,11 +622,29 @@ class InputLogprobProcessor:
 
         borrow_logprob_memory = False
         if pruned_states.is_cuda:
-            borrow_logprob_memory = self._can_borrow_logprob_memory(
-                chunk_size=chunk_size,
-                borrow_logits=not skip_chunking_for_dp_attn,
-                lm_head_scratch_bytes=lm_head_scratch_bytes,
+            # LoRA lm_head passes are planned on the fixed chunk before the forward.
+            may_shrink = (
+                self.enable_logprobs_chunk
+                and not skip_chunking_for_dp_attn
+                and not hasattr(lm_head, "set_lm_head_pass")
             )
+            borrow_rows, free_rows = self._min_over_chunking_group(
+                self._graph_pool_fit_rows(
+                    borrow_logits=not skip_chunking_for_dp_attn,
+                    lm_head_scratch_bytes=lm_head_scratch_bytes,
+                ),
+                (
+                    self._free_memory_fit_rows(
+                        lm_head_scratch_bytes, pruned_states.device
+                    )
+                    if may_shrink
+                    else chunk_size
+                ),
+            )
+            # Borrow only when the whole planned chunk fits on every TP rank.
+            borrow_logprob_memory = borrow_rows >= chunk_size
+            if not borrow_logprob_memory and free_rows < chunk_size:
+                chunk_size = self._shrink_chunk(free_rows)
 
         return self._forward_by_chunk(
             pruned_states,
@@ -650,13 +661,12 @@ class InputLogprobProcessor:
             ),
         )
 
-    def _can_borrow_logprob_memory(
+    def _graph_pool_fit_rows(
         self,
-        chunk_size: int,
         borrow_logits: bool,
         lm_head_scratch_bytes: Tuple[int, int] = (0, 0),
-    ) -> bool:
-        """Borrow only when the planned chunk fits on every TP rank.
+    ) -> int:
+        """Rows whose logprob scratch fits the idle graph pool on this rank.
 
         Resizing chunks to graph-pool capacity changes LM-head GEMM shapes
         and their rounding. Keep chunk boundaries independent of the graph
@@ -680,21 +690,51 @@ class InputLogprobProcessor:
             if borrow_logits and is_symmetric_memory_enabled()
             else graph_pool_borrow_largest_run()
         )
-        fit_rows = (
+        return (
             max(0, free_run - _GRAPH_POOL_BORROW_SLACK_BYTES - scratch_bytes)
             // bytes_per_row
         )
-        if self.chunking_group is not None:
-            capacity = torch.tensor(fit_rows, dtype=torch.int64, device="cpu")
-            torch.distributed.all_reduce(
-                capacity,
-                op=torch.distributed.ReduceOp.MIN,
-                group=self.chunking_group,
+
+    def _free_memory_fit_rows(
+        self, lm_head_scratch_bytes: Tuple[int, int], device: torch.device
+    ) -> int:
+        """Rows whose logits fit free device memory on this rank."""
+        scratch_bytes, scratch_bytes_per_row = lm_head_scratch_bytes
+        # The same three full-vocabulary fp32 matrices a borrowed TP gather holds.
+        bytes_per_row = 3 * self.vocab_size * 4 + scratch_bytes_per_row
+        return (
+            max(
+                0,
+                _free_device_bytes(device)
+                - _GRAPH_POOL_BORROW_SLACK_BYTES
+                - scratch_bytes,
             )
-            fit_rows = int(capacity.item())
-        # Fall back to the existing reserved workspace if borrowing cannot
-        # hold the whole chunk; do not change LoRA or logprob chunk boundaries.
-        return fit_rows >= chunk_size
+            // bytes_per_row
+        )
+
+    def _min_over_chunking_group(self, *rows: int) -> Tuple[int, ...]:
+        """Element-wise minimum over the TP ranks, so every rank plans alike."""
+        if self.chunking_group is None:
+            return rows
+        capacity = torch.tensor(rows, dtype=torch.int64, device="cpu")
+        torch.distributed.all_reduce(
+            capacity,
+            op=torch.distributed.ReduceOp.MIN,
+            group=self.chunking_group,
+        )
+        return tuple(capacity.tolist())
+
+    @staticmethod
+    def _shrink_chunk(fit_rows: int) -> int:
+        """Rows of a chunk shrunk to fit free memory, where it would otherwise OOM."""
+        print_warning_once(
+            "Input logprob chunks are shrunk to fit free GPU memory, so long "
+            "prompt-logprob requests take more LM-head passes. A lower "
+            "--mem-fraction-static leaves room for full chunks."
+        )
+        return max(
+            _SHRUNK_CHUNK_ROW_ALIGN, fit_rows - fit_rows % _SHRUNK_CHUNK_ROW_ALIGN
+        )
 
     def select_input_candidates(
         self,
