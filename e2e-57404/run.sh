@@ -1,12 +1,13 @@
 #!/usr/bin/env bash
-# One-shot GPU check for PR 57404 v2 (shrink an input-logprob chunk only when it
-# does not fit free memory): set up the pod, then run driver.py. Safe to start twice: a second copy exits on the lock, and finished
+# One-shot GPU check for PR 57404 v3 (shrink an input-logprob chunk once at
+# start-up when it does not fit): set up the pod, then run driver.py.
+# Safe to start twice: a second copy exits on the lock, and finished
 # setup steps and finished driver steps are skipped on a restart.
 set -uo pipefail
 
 main() {
   export WORK="${WORK:-/root/e2e57404}"
-  export FIX_SHA="${FIX_SHA:-415c5c8ea040c18ef730fc3109ba118b7e36915c}"
+  export FIX_SHA="${FIX_SHA:-8f70570770a3eedeb6cebd1c561ae279f2c82a68}"
   # The main commit merged into the PR branch: main and fix differ only by the PR.
   export MAIN_SHA="${MAIN_SHA:-7aa3c2d6172447a818a4b1d23b9db3888baaa335}"
   local fork_url="${FORK_URL:-https://github.com/weichaohuang1220/sglang.git}"

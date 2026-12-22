@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
-"""GPU end-to-end check for PR 57404 v2: an input-logprob chunk keeps its
-2048-row default and is shrunk only when its logits would not fit free memory.
+"""GPU end-to-end check for PR 57404 v3: an input-logprob chunk keeps its
+2048-row default and is shrunk once at start-up when its logits would not fit
+the memory left after start-up.
 
 Runs main and the fix commit side by side on one pod and writes every result to
 $WORK/results (one JSON per step, SUMMARY.md, results.tgz). A step whose JSON
@@ -61,7 +62,7 @@ MAX_CAL_LAUNCHES = 4
 
 
 # The fix logs this once when it shrinks a chunk to fit free memory.
-SHRINK_MARK = "Input logprob chunks are shrunk to fit free GPU memory"
+SHRINK_MARK = "Input logprob chunks use"
 # The reporter had 3.34 GB free after start-up; 0.80 leaves about that on a 4090.
 ISSUE_MF = float(os.environ.get("ISSUE_MF", "0.80"))
 # sglang.benchmark.serving (now server_traffic): streaming, prompt logprobs.
@@ -219,7 +220,7 @@ def fix_files():
 
 def code_version():
     src = (REPO / "python/sglang/srt/layers/logprob_processor.py").read_text()
-    return "fix" if "def _free_memory_fit_rows" in src else "main"
+    return "fix" if "def fit_input_logprob_chunks_to_memory" in src else "main"
 
 
 # ----------------------------------------------------------------------------
@@ -1223,7 +1224,7 @@ def bench_client(tag, conc, n):
             str(n),
         ]
     try:
-        r = run(cmd, timeout=3600, cwd=str(WORK))
+        r = run(cmd, timeout=3600, cwd=str(LOGS))
         text, rc = r.stdout + r.stderr, r.returncode
     except subprocess.TimeoutExpired:
         text, rc = "TIMEOUT", -1
@@ -1397,7 +1398,7 @@ def _num(v, fmt=".1f"):
 
 
 def write_summary():
-    L = ["# GPU results: PR 57404 v2 (shrink a chunk only when it does not fit)", ""]
+    L = ["# GPU results: PR 57404 v3 (shrink a chunk once at start-up when it does not fit)", ""]
     env = load_step("env") or {}
     L += [f"- main: `{MAIN_SHA}`", f"- fix: `{FIX_SHA}`"]
     if env:

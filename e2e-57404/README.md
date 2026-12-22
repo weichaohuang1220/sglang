@@ -1,4 +1,4 @@
-# PR 57404 新方案的 GPU 验证
+# PR 57404 第三版的 GPU 验证：启动时定一次分块
 
 不属于 PR，只在验证用的分支上。
 
@@ -9,7 +9,7 @@ RunPod，2 张 RTX 4090，筛选 CUDA 13.0，模板 "PyTorch 2.15.0 · CUDA 13.0
 ## 启动：在 pod 的 Web Terminal 粘贴这一行
 
 ```
-cd /root && git clone -q --depth 1 -b claude/project-thread-79de0j https://github.com/weichaohuang1220/sglang.git s57404 && (setsid nohup bash s57404/e2e-57404/run.sh >> /root/run57404.out 2>&1 < /dev/null &) ; sleep 5; tail -n 30 -f /root/run57404.out
+rm -rf /root/s57404 /root/e2e57404/results /root/e2e57404/logs; cd /root && git clone -q --depth 1 -b claude/project-thread-79de0j https://github.com/weichaohuang1220/sglang.git s57404 && (setsid nohup bash s57404/e2e-57404/run.sh >> /root/run57404.out 2>&1 < /dev/null &) ; sleep 5; tail -n 30 -f /root/run57404.out
 ```
 
 Ctrl+C 只停止查看，任务继续跑。重新查看：`tail -n 30 -f /root/run57404.out`
