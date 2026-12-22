@@ -13,10 +13,11 @@ from unittest import mock
 
 import torch
 
-from sglang.srt.layers import logprob_processor
+from sglang.srt.environ import envs
 from sglang.srt.layers.logprob_processor import (
     _GRAPH_POOL_BORROW_SLACK_BYTES,
     InputLogprobProcessor,
+    fit_input_logprob_chunks_to_memory,
 )
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.logprob_test_utils import coverage_cases, finalized
@@ -147,78 +148,94 @@ class TestLogprobChunkStitching(CustomTestCase):
         self._sweep(with_token_ids=True)
 
 
+class _Head(torch.nn.Module):
+    def __init__(self, processor):
+        super().__init__()
+        self.input_logprob_processor = processor
+
+
+class _LoRALMHead(torch.nn.Module):
+    def set_lm_head_pass(self, pass_idx):
+        pass
+
+
 class TestChunkFitsFreeMemory(CustomTestCase):
-    """A chunk whose logits do not fit free GPU memory used to OOM and kill the
-    server; it is shrunk instead, and keeps its size whenever it fits."""
+    """A chunk whose logits do not fit the memory left after start-up used to OOM
+    on the first long prompt-logprob request and kill the server. It is shrunk
+    once at start-up instead, and keeps its size whenever it fits."""
 
     BYTES_PER_ROW = 3 * VOCAB * 4
 
-    def _forward(self, free_rows, lm_head=None, chunking_group=None):
-        torch.manual_seed(0)
+    def _fit(self, free_rows, chunking_group=None, extra_module=None):
         proc = InputLogprobProcessor(vocab_size=VOCAB, chunking_group=chunking_group)
         proc.enable_fast_input_logprobs = False
-        batch = _build_batch([(150, 0), (150, 0)], with_token_ids=True)
-        pruned_states, sample_indices, input_logprob_indices, t2s, metadata = batch
-        reference, reference_sampled = _run(proc, batch, False, 10**9)
         proc.enable_logprobs_chunk = True
         proc.logprobs_chunk_size = 2048
+        model = _Head(proc)
+        if extra_module is not None:
+            model.extra = extra_module
+        free_bytes = _GRAPH_POOL_BORROW_SLACK_BYTES + free_rows * self.BYTES_PER_ROW
+        with mock.patch.object(
+            torch.cuda, "mem_get_info", return_value=(free_bytes, 0)
+        ):
+            fit_input_logprob_chunks_to_memory(model, device="cuda")
+        return proc
+
+    def _rows_per_call(self, proc):
+        chunk_size = proc.logprobs_chunk_size
+        torch.manual_seed(0)
+        batch = _build_batch([(150, 0), (150, 0)], with_token_ids=True)
+        reference, reference_sampled = _run(proc, batch, False, 10**9)
+        pruned_states, sample_indices, input_logprob_indices, t2s, metadata = batch
+        proc.enable_logprobs_chunk = True
         rows_per_call = []
 
         def get_logits_fn(states, lm_head, logits_metadata, **kwargs):
             rows_per_call.append(states.shape[0])
             return states.float()
 
-        free_bytes = _GRAPH_POOL_BORROW_SLACK_BYTES + free_rows * self.BYTES_PER_ROW
-        with (
-            mock.patch.object(torch.Tensor, "is_cuda", property(lambda _: True)),
-            mock.patch.object(proc, "_graph_pool_fit_rows", return_value=0),
-            mock.patch.object(
-                logprob_processor, "_free_device_bytes", return_value=free_bytes
-            ),
-        ):
-            result, sampled = proc.forward(
-                pruned_states=pruned_states,
-                sample_indices=sample_indices,
-                input_logprob_indices=input_logprob_indices,
-                token_to_seq_idx=t2s,
-                lm_head=lm_head,
-                get_logits_fn=get_logits_fn,
-                logits_metadata=metadata,
-            )
+        proc.logprobs_chunk_size = chunk_size
+        result, sampled = proc.forward(
+            pruned_states=pruned_states,
+            sample_indices=sample_indices,
+            input_logprob_indices=input_logprob_indices,
+            token_to_seq_idx=t2s,
+            lm_head=None,
+            get_logits_fn=get_logits_fn,
+            logits_metadata=metadata,
+        )
         got = finalized(result)
-        want = finalized(reference)
-        self.assertEqual(want.top_logprobs_val, got.top_logprobs_val)
-        self.assertEqual(want.token_ids_logprobs_val, got.token_ids_logprobs_val)
-        torch.testing.assert_close(want.token_logprobs, got.token_logprobs)
+        self.assertEqual(reference.top_logprobs_val, got.top_logprobs_val)
+        self.assertEqual(reference.token_ids_logprobs_val, got.token_ids_logprobs_val)
+        torch.testing.assert_close(reference.token_logprobs, got.token_logprobs)
         torch.testing.assert_close(reference_sampled, sampled)
         return rows_per_call
 
     def test_chunk_shrinks_to_fit_free_memory(self):
-        rows_per_call = self._forward(free_rows=100)
+        proc = self._fit(free_rows=100)
+        self.assertEqual(proc.logprobs_chunk_size, 64)
+        rows_per_call = self._rows_per_call(proc)
         self.assertEqual(sum(rows_per_call), 300)
         self.assertEqual(max(rows_per_call), 64)
 
     def test_chunk_that_fits_keeps_its_size(self):
-        self.assertEqual(self._forward(free_rows=300), [300])
+        self.assertEqual(self._fit(free_rows=5000).logprobs_chunk_size, 2048)
 
-    def test_ranks_shrink_to_the_smallest_fit_in_one_all_reduce(self):
-        # Another TP rank fits 70 rows; one all-reduce carries both capacities.
-        reduced = []
-
+    def test_ranks_shrink_to_the_smallest_fit(self):
+        # Another TP rank fits 200 rows: every rank shrinks to it.
         def all_reduce(tensor, op, group):
-            reduced.append(tensor.tolist())
-            tensor.copy_(torch.minimum(tensor, torch.tensor([0, 70])))
+            tensor.copy_(torch.minimum(tensor, torch.tensor(200)))
 
         with mock.patch.object(torch.distributed, "all_reduce", all_reduce):
-            rows_per_call = self._forward(free_rows=300, chunking_group=object())
-        self.assertEqual(reduced, [[0, 300]])
-        self.assertEqual(sum(rows_per_call), 300)
-        self.assertEqual(max(rows_per_call), 64)
+            proc = self._fit(free_rows=5000, chunking_group=object())
+        self.assertEqual(proc.logprobs_chunk_size, 192)
 
-    def test_lora_lm_head_chunk_is_not_shrunk(self):
-        # LoRA lm_head passes are planned on the fixed chunk before the forward.
-        lm_head = mock.Mock(spec=["set_lm_head_pass", "reset_lm_head_pass"])
-        self.assertEqual(self._forward(free_rows=100, lm_head=lm_head), [300])
+    def test_lora_lm_head_or_explicit_size_keeps_its_size(self):
+        # LoRA plans its lm_head passes on the configured chunk size.
+        proc = self._fit(free_rows=100, extra_module=_LoRALMHead())
+        self.assertEqual(proc.logprobs_chunk_size, 2048)
+        with envs.SGLANG_LOGPROB_CHUNK_SIZE.override(2048):
+            self.assertEqual(self._fit(free_rows=100).logprobs_chunk_size, 2048)
 
 
 if __name__ == "__main__":

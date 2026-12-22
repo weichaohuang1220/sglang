@@ -150,6 +150,7 @@ from sglang.srt.layers.cp.base import get_cp_strategy, is_cp_sharded_padded
 from sglang.srt.layers.cp.utils import from_cp_sharded
 from sglang.srt.layers.dp_attention import get_dp_tp_group, require_mlp_sync
 from sglang.srt.layers.layernorm_sp import is_muse_spark_architecture
+from sglang.srt.layers.logprob_processor import fit_input_logprob_chunks_to_memory
 from sglang.srt.layers.moe import initialize_moe_config
 from sglang.srt.layers.quantization.fp4_utils import initialize_fp4_gemm_config
 from sglang.srt.layers.quantization.fp8_utils import initialize_fp8_gemm_config
@@ -1393,6 +1394,10 @@ class Scheduler(
         )
 
         refresh_deep_gemm_layout_memory_budget(model_runner, only_if_initialized=True)
+        # After every start-up allocation: chunks that would OOM are shrunk once.
+        fit_input_logprob_chunks_to_memory(
+            model=model_runner.model, device=model_runner.device
+        )
 
         if (
             get_exec().moe.elastic_ep_backend is not None

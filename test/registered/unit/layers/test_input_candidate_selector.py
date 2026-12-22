@@ -52,8 +52,10 @@ class _StridedProcessor(InputLogprobProcessor):
     # leave through pinned host copies.
     pinned_copy = False
 
-    def _graph_pool_fit_rows(self, borrow_logits, lm_head_scratch_bytes=(0, 0)):
-        return 1 << 40 if self.pinned_copy else 0
+    def _can_borrow_logprob_memory(
+        self, chunk_size, borrow_logits, lm_head_scratch_bytes=(0, 0)
+    ):
+        return self.pinned_copy
 
     def select_input_candidates(
         self, selector, logits, k, first_position, log_normalizer
